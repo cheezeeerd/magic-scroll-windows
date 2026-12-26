@@ -38,14 +38,17 @@ use windows_sys::{
                 CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
                 OpenServiceW, QueryServiceConfigW, QueryServiceStatus, StartServiceW,
                 QUERY_SERVICE_CONFIGW as ServiceConfig, SC_MANAGER_CONNECT,
-                SC_MANAGER_CREATE_SERVICE, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
-                SERVICE_KERNEL_DRIVER, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-                SERVICE_START, SERVICE_STATUS as ServiceStatus, SERVICE_STOP, SERVICE_STOPPED,
+                SC_MANAGER_CREATE_SERVICE, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START,
+                SERVICE_ERROR_NORMAL, SERVICE_KERNEL_DRIVER, SERVICE_QUERY_CONFIG,
+                SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+                SERVICE_STATUS as ServiceStatus, SERVICE_STOP, SERVICE_STOPPED,
             },
             SystemInformation::GetSystemDirectoryW,
         },
     },
 };
+mod stop;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn download_option(downloaded: bool) -> (String, u16) {
@@ -1378,6 +1381,42 @@ fn service_binary_matches(binary: &str, destination: &Path) -> bool {
         .eq_ignore_ascii_case(&destination.to_string_lossy())
 }
 
+fn verify_owned_driver(
+    state: &State,
+    service: Option<&ScHandle>,
+    destination: &Path,
+) -> Result<()> {
+    // A newly revoked or blocked signature must not prevent removal of our
+    // own byte-identical file. Rollback verifies ownership by the pinned hash.
+    if state.file_created && destination.try_exists()? && file_hash(destination)? != HASH {
+        return Err(fail(
+            "Driver file changed. Refusing to remove an unrelated or modified file.",
+        ));
+    }
+    if let Some(s) = service {
+        if !service_binary_matches(&service_binary(s)?, destination) {
+            return Err(fail(
+                "Service binary path changed. Refusing to delete another installation.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn require_unused_driver() -> Result<()> {
+    for (_, instance) in enumerate(&device_set(false)?)? {
+        if filters(&mouse(&instance)?)?
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(SERVICE))
+        {
+            return Err(fail(
+                "A matching mouse still uses the shared driver. Refusing to unload it.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn undo(state: &mut State) -> Result<()> {
     // Validate everything before modifying anything during rollback.
     validate_state(state)?;
@@ -1391,21 +1430,8 @@ fn undo(state: &mut State) -> Result<()> {
         None
     };
     let destination = destination()?;
-    // A newly revoked or blocked signature must not prevent removal of our
-    // own byte-identical file. Rollback verifies ownership by the pinned hash.
-    if state.file_created && destination.exists() && file_hash(&destination)? != HASH {
-        return Err(fail(
-            "Driver file changed. Refusing to remove an unrelated or modified file.",
-        ));
-    }
+    verify_owned_driver(state, service.as_ref(), &destination)?;
     if state.service_created {
-        if let Some(ref s) = service {
-            if !service_binary_matches(&service_binary(s)?, &destination) {
-                return Err(fail(
-                    "Service binary path changed. Refusing to delete another installation.",
-                ));
-            }
-        }
         for (_, instance) in enumerate(&device_set(false)?)? {
             if !state
                 .devices
@@ -1421,30 +1447,27 @@ fn undo(state: &mut State) -> Result<()> {
     }
     undo_devices(state, 0)?;
     if state.service_created {
-        for (_, instance) in enumerate(&device_set(false)?)? {
-            if filters(&mouse(&instance)?)?
-                .iter()
-                .any(|entry| entry.eq_ignore_ascii_case(SERVICE))
-            {
-                return Err(fail(
-                    "A matching mouse still uses the shared driver. Refusing to unload it.",
-                ));
-            }
-        }
+        require_unused_driver()?;
         if let Some(ref service) = service {
+            stop::ensure_stopped(
+                || Ok(status(service)?.dwCurrentState),
+                || {
+                    let mut result: ServiceStatus = unsafe { zeroed() };
+                    if unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut result) } == 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                },
+                std::thread::sleep,
+            )?;
+            // Another setup may have attached a mouse while we waited.
+            verify_owned_driver(state, Some(service), &destination)?;
+            require_unused_driver()?;
             if status(service)?.dwCurrentState != SERVICE_STOPPED {
-                let mut result: ServiceStatus = unsafe { zeroed() };
-                if unsafe { ControlService(service.0, 1, &mut result) } == 0 {
-                    return Err(fail(format!(
-                        "Could not unload driver: {}. Restart and retry rollback.",
-                        io::Error::last_os_error()
-                    )));
-                }
-                if status(service)?.dwCurrentState != SERVICE_STOPPED {
-                    return Err(fail(
-                        "Driver is still stopping. Retry rollback after it stops.",
-                    ));
-                }
+                return Err(fail(
+                    "Driver status changed during removal. Keep the journal and retry Remove all.",
+                ));
             }
             if unsafe { DeleteService(service.0) } == 0 {
                 return Err(io::Error::last_os_error().into());
@@ -1454,7 +1477,7 @@ fn undo(state: &mut State) -> Result<()> {
     }
     drop(service);
     if state.file_created {
-        if destination.exists() {
+        if destination.try_exists()? {
             std::fs::remove_file(destination)?;
         }
         state.file_created = false;

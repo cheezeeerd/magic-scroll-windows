@@ -14,6 +14,11 @@ reconnect on one Windows 11 machine. Still check:
 - Horizontal scrolling in ordinary content, speed and direction.
 - 30+ minutes idle, sleep/wake and cold reboot.
 - Rollback and restoration of native movement/clicks.
+- Remove all while the driver is already stopping. Check that setup waits
+  without sending a second stop and removes owned files only after a confirmed
+  stop. If Windows refuses to unload it (1052), keep the journal and check that
+  the driver and service remain. Restart Windows and retry Remove all from the
+  same folder, even if the recorded mice are no longer listed.
 - Multiple paired mice: select one and add another later; install all; reconnect
   a disconnected selected mouse; remove one and verify the other still scrolls;
   remove all and verify both still move and click. Remove the last recorded mouse
