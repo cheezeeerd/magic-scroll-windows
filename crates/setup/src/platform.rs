@@ -10,7 +10,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, IsTerminal, Read, Write},
     mem::{size_of, zeroed},
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
@@ -28,6 +28,7 @@ use windows_sys::{
             CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid, WinTrust::*,
             SECURITY_MAX_SID_SIZE,
         },
+        Storage::FileSystem::MoveFileW,
         System::{
             Console::{
                 GetConsoleScreenBufferInfo, SetConsoleTextAttribute, CONSOLE_SCREEN_BUFFER_INFO,
@@ -915,13 +916,18 @@ fn check_journal_for_install(state: &State) -> Result<()> {
     Ok(())
 }
 
+fn check_pending_journal(journal: &Path) -> Result<()> {
+    if journal.with_extension("pending.json").try_exists()? {
+        return Err(fail("A pending journal exists. Preserve it and resolve the previous incomplete operation before continuing."));
+    }
+    Ok(())
+}
+
 fn preflight(path: &Path, journal: &Path, selected: &[String]) -> Result<Preflight> {
     if selected.is_empty() {
         return Err(fail("No new mice selected"));
     }
-    if journal.with_extension("pending.json").try_exists()? {
-        return Err(fail("A pending journal exists. Preserve it and resolve the previous incomplete operation before continuing."));
-    }
+    check_pending_journal(journal)?;
     let manager = manager(SC_MANAGER_CONNECT)?;
     let destination = destination()?;
     let state = if journal.try_exists()? {
@@ -1322,6 +1328,9 @@ pub fn install_selected(path: &Path, journal: &Path, selected: &[String]) -> Res
         match rollback {
             Ok(()) => {
                 save(journal, &state, false)?;
+                if actions.create_journal {
+                    archive_removed_journal(journal, &state)?;
+                }
                 eprintln!("Transaction rolled back.");
             }
             Err(e) => {
@@ -1539,9 +1548,7 @@ pub fn remove_selected(journal: &Path, selection: RemovalSelection) -> Result<()
     match selection {
         RemovalSelection::All => rollback(journal),
         RemovalSelection::One(instance) => {
-            if journal.with_extension("pending.json").try_exists()? {
-                return Err(fail("A pending journal exists. Preserve it and resolve the previous incomplete operation before continuing."));
-            }
+            check_pending_journal(journal)?;
             let mut state = load_state(journal)?;
             let destination = destination()?;
             if destination.try_exists()? && file_hash(&destination)? != HASH {
@@ -1563,6 +1570,8 @@ pub fn remove_selected(journal: &Path, selection: RemovalSelection) -> Result<()
 }
 
 pub fn rollback(journal: &Path) -> Result<()> {
+    // Saving rollback progress needs this name. Check before any detach.
+    check_pending_journal(journal)?;
     if !journal.try_exists()? {
         return Err(fail("No removal journal was found. Existing mouse attachments and drivers cannot safely be removed without their installation records."));
     }
@@ -1570,6 +1579,7 @@ pub fn rollback(journal: &Path) -> Result<()> {
     let result = undo(&mut state);
     save(journal, &state, false)?;
     result?;
+    archive_removed_journal(journal, &state)?;
     if state.external_shared {
         println!("Recorded mouse attachments were removed. The existing shared driver and service were left in place.");
     } else {
@@ -1578,9 +1588,93 @@ pub fn rollback(journal: &Path) -> Result<()> {
     Ok(())
 }
 
+// A completed rollback still looks like an interrupted install to preflight.
+// Keep the record, but free the active name only after a successful full undo.
+fn archive_removed_journal(journal: &Path, state: &State) -> Result<()> {
+    if state.file_created || state.service_created || state.devices.iter().any(|d| d.filter_added) {
+        return Err(fail("The removal journal still has active entries."));
+    }
+    let filename = journal.file_name().ok_or("Missing journal file name")?;
+    let from: Vec<u16> = journal.as_os_str().encode_wide().chain([0]).collect();
+    for index in 1..=1000 {
+        let mut name = std::ffi::OsString::from(format!("removed-{index}-"));
+        name.push(filename);
+        let archive = journal.with_file_name(name);
+        let to: Vec<u16> = archive.as_os_str().encode_wide().chain([0]).collect();
+        // MoveFileW never replaces an existing archive. Both paths are
+        // NUL-terminated and live for the duration of the call.
+        if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } != 0 {
+            println!("Saved removal record: {}", archive.display());
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(fail(format!(
+                "Removal finished but setup could not archive the journal: {error}. Keep it and retry Remove all."
+            )));
+        }
+    }
+    Err(fail(
+        "No free removal record name. Move older removal records and retry Remove all.",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_removal_frees_the_install_path_without_replacing_older_records() {
+        let dir =
+            std::env::temp_dir().join(format!("magic-scroll-rollback-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let journal = dir.join("test.state.json");
+        let first = dir.join("removed-1-test.state.json");
+        let second = dir.join("removed-2-test.state.json");
+        let mut state = State {
+            version: 3,
+            hash: HASH.into(),
+            file_created: false,
+            service_created: false,
+            external_shared: false,
+            devices: vec![DeviceState {
+                instance: format!("{}\\example", crate::HARDWARE),
+                filter_added: false,
+            }],
+        };
+        // An earlier release may have left a fully detached journal in place.
+        for (external, archive) in [(false, &first), (true, &second)] {
+            state.external_shared = external;
+            save(&journal, &state, true).unwrap();
+            assert!(check_journal_for_install(&state).is_err());
+            rollback(&journal).unwrap();
+            assert!(!journal.try_exists().unwrap());
+            assert_eq!(load_state(archive).unwrap().external_shared, external);
+        }
+        assert!(!load_state(&first).unwrap().external_shared);
+        for path in [first, second] {
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn remove_all_checks_for_a_pending_save_before_processing_the_journal() {
+        let dir = std::env::temp_dir().join(format!("magic-scroll-pending-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let journal = dir.join("test.state.json");
+        let pending = journal.with_extension("pending.json");
+        std::fs::write(&journal, b"old").unwrap();
+        std::fs::write(&pending, b"new").unwrap();
+        let error = remove_selected(&journal, RemovalSelection::All).unwrap_err();
+        assert!(error.to_string().contains("pending journal"));
+        assert_eq!(std::fs::read(&journal).unwrap(), b"old");
+        assert_eq!(std::fs::read(&pending).unwrap(), b"new");
+        std::fs::remove_file(journal).unwrap();
+        std::fs::remove_file(pending).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn sha256_hex_preserves_standard_vectors_and_zero_padding() {
         assert_eq!(hex_hash(&[0x00, 0x0f, 0xa0, 0xff]), "000fa0ff");
