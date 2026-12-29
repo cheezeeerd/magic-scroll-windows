@@ -136,7 +136,7 @@ it does not resolve these connection or driver-stop problems.
 | Mouse not found | Connect the USB-C model over Bluetooth; this installer targets PID `0323`. |
 | Multiple target mice found | Use the guided setup menu to select a mouse or all listed mice. |
 | Hash or signature mismatch | The file differs from the supported version. Include the exact error when reporting it. |
-| Download folder already exists | Check the previous download, or choose a new folder with the command-line option below. |
+| Interrupted download | Close other setup windows and choose **1** again. If the driver is missing, type **RETRY** to keep the old folder under `incomplete-download-N` and start over, or **0** to cancel. The command-line options still require a new folder. |
 | Existing driver, service or filter | Setup reuses only the exact verified driver and matching service. Incomplete or conflicting installations are left untouched. |
 | Administrator access denied | Installation/removal need **Run as administrator**; downloading and testing do not. |
 | Windows refuses the driver | Check the Windows error and setup's cleanup result. |

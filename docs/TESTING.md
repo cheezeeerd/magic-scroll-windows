@@ -25,6 +25,12 @@ reconnect on one Windows 11 machine. Still check:
   driver, and pre-existing mouse attachments remain intact. Reject mismatched
   or incomplete services and driver files.
 
+Interrupt option 1 before the driver is extracted. Close other setup windows,
+then choose 1 again and cancel. Verify the original folder did not move.
+Retry twice with `RETRY` and check each previous folder is intact in a separate
+`incomplete-download-N` directory. A completed download must still go through
+verification without a move or a second download.
+
 Use disposable test machines for installer failures: missing administrator access,
 existing files/services/filters, wrong hashes or signatures, driver-load refusal,
 disk/write failures, device disappearance and restart/unload failures. Confirm

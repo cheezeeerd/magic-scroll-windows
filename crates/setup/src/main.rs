@@ -6,6 +6,8 @@ use std::{error::Error, ffi::OsString, path::Path};
 mod pe;
 #[cfg(windows)]
 mod platform;
+#[cfg(any(windows, test))]
+mod retry;
 
 // Pin the one driver image actually audited and tested; newer versions need
 // their own review instead of silently being accepted.
@@ -124,6 +126,18 @@ fn wizard() -> Result<(), Box<dyn Error>> {
                 "0" => return Ok(Flow::Exit),
                 "1" => {
                     if !driver.try_exists()? {
+                        if folder.try_exists()? {
+                            println!("The driver is missing from driver-download. Close any other setup windows first.");
+                            println!("Type RETRY to move the whole folder into a new incomplete-download-N folder and start a fresh download (about 2.5 GB free needed), or 0 to return:");
+                            let Some(approval) = answer()? else {
+                                return Ok(Flow::Exit);
+                            };
+                            if approval != "RETRY" {
+                                return Ok(Flow::Home);
+                            }
+                            let saved = retry::preserve(&folder, &driver)?;
+                            println!("Previous download saved in {}", saved.display());
+                        }
                         platform::prepare(&folder)?;
                     }
                     platform::check_download(&driver)?;
